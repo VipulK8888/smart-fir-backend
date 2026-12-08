@@ -453,10 +453,15 @@ def set_google_password():
             return jsonify({"status": "error", "message": "User not found"}), 404
 
         users_col.update_one({"email": email}, {"$set": {"password": hash_password(password)}})
+        role = existing_user.get("role", "user")
+        token = create_access_token(email, role, db)
         log_audit(db, email, "set_google_password", "users", email)
 
         return jsonify({
             "status": "success",
+            "token": token,
+            "email": email,
+            "role": role,
             "message": "Password set successfully"
         })
     except Exception as e:
