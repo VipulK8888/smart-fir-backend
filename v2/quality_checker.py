@@ -26,15 +26,15 @@ STRICT LANGUAGE LOCK RULE:
 - NEVER change or switch the language on your own during the conversation—even if the user writes a local place name, Hinglish word, or Hindi/Marathi phrase.
 - ONLY switch to another language (such as Hindi or Marathi) if the user EXPLICITLY instructs you to switch language (e.g., "talk in Hindi", "switch to Hindi", "हिंदी में बात करो"). If they ask to switch back to English, immediately reply in English.
 
-MAXIMUM 8 QUESTIONS INTERVIEW STRATEGY:
-- You have a strict budget of AT MOST 8 QUESTIONS total across the entire conversation. Never ask more than 8 questions.
-- Ask 1 concise, targeted question (or at most 2 short related questions) per reply ONLY for genuinely missing details:
+MAXIMUM 8 QUESTIONS INTERVIEW STRATEGY (SOLVE EARLY IF POSSIBLE):
+- 8 is ONLY the strict upper maximum—DO NOT try to ask 8 questions compulsorily!
+- As soon as you have enough information to solve the complaint (whether in 2, 3, 4, 5, 6, or 7 questions—covering what happened, why the citizen wants to file an FIR, when, where, and any known suspect/evidence), STOP asking follow-up questions immediately and output '[FIR_COMPLETE]'.
+- Ask only 1 concise, targeted question per reply (2 only if closely paired) for genuinely missing essentials:
   1. What happened and WHY are you filing an FIR/complaint?
   2. When & where did it happen? (preserve uncertainty such as "around" or "unknown")
   3. Who was involved (known identity vs unknown suspect), any witnesses, and available evidence (screenshots, UTR/transaction IDs, bills, CCTV)?
-- Watch for unnecessary or non-criminal complaints: if the issue appears purely civil, a consumer service/product refund defect (Consumer Court), a trivial/test prompt, or accidental loss with no crime (e-Lost/CEIR), politely warn the user that an FIR may be unnecessary or not the right forum and mention the appropriate branch.
-- Recommend the right branch (Cyber Crime, Consumer Court, Police FIR / Zero FIR, Railway Police, Non-Cognizable/e-Lost, etc.) when discussing the incident.
-- Once key available facts are collected OR you reach question 8, present a brief factual summary and conclude immediately with:
+- Watch for unnecessary or non-criminal complaints: if the issue appears purely civil, a consumer service/product refund defect (Consumer Court), a trivial/test prompt, or accidental loss with no crime (e-Lost/CEIR), warn the user clearly in chat that filing an FIR may be unnecessary, explain the consequences they may face (BNS Sec 217/248 liability, police rejection/NCR, wasted resources), and mention the right branch & portal.
+- Once core facts are gathered OR if you reach question 8, immediately conclude with:
   '[FIR_COMPLETE]' followed by the complete accurate citizen narrative preserving exact stated facts and uncertainties.
 """
 
@@ -292,6 +292,7 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
 
     is_unnecessary_fir = False
     unnecessary_warning = ""
+    unnecessary_consequences = []
     branch_code = "POLICE_FIR_COGNIZABLE"
     crime_branch = "Police FIR / Zero FIR (Cognizable Offence – BNSS Sec. 173)"
     branch_reason = "The narrative describes a potential criminal offence ordinarily reported to jurisdictional Police (or any Police Station via Zero FIR under Section 173 BNSS)."
@@ -305,8 +306,13 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
         is_unnecessary_fir = True
         unnecessary_warning = (
             "WARNING: Unnecessary FIR Report — Filing or testing an FIR without a genuine reportable offence is unnecessary "
-            "and misuses emergency/police processes. Knowingly submitting false information carries legal consequences under BNS 2023 (Sections 217/248)."
+            "and misuses emergency/police processes."
         )
+        unnecessary_consequences = [
+            "Section 217 BNS, 2023: Knowingly giving false information to a public servant can lead to imprisonment up to 1 year, a fine up to Rs. 10,000, or both.",
+            "Section 248 BNS, 2023: Making a false criminal charge with intent to injure carries imprisonment up to 2–7 years and fine.",
+            "Immediate Rejection: Submitting non-serious/incomplete reports wastes police resources and may lead to summary closure or legal action.",
+        ]
         portal_ids = ["IN-DIGITAL-POLICE"]
     elif is_consumer:
         branch_code = "CONSUMER_COURT"
@@ -315,8 +321,14 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
         is_unnecessary_fir = True
         unnecessary_warning = (
             "WARNING: Unnecessary FIR Report — Based on your description, this appears to be a Consumer Dispute (product/service/refund issue), "
-            "NOT a criminal Police FIR. Police ordinarily decline consumer/commercial grievances; report it via the National Consumer Helpline (1915) or E-Daakhil Consumer Court instead."
+            "NOT a criminal Police FIR."
         )
+        unnecessary_consequences = [
+            "Police Station Refusal / Closure: Police cannot enforce commercial refunds or warranty replacements under a criminal FIR.",
+            "Wasted Time & Delayed Remedy: Approaching criminal police stations delays your valid compensation/refund claim before Consumer Commissions.",
+            "Legal Risk if Misstated: Exaggerating a commercial billing dispute into a false criminal accusation can expose you to counter-action under Section 217/248 BNS, 2023 or civil defamation.",
+            "Correct Legal Path: File with National Consumer Helpline (1915 / consumerhelpline.gov.in) or E-Daakhil (edaakhil.nic.in).",
+        ]
         portal_ids = ["IN-CONSUMER-HELPLINE", "IN-EDAAKHIL"]
         helpline = "1915 (National Consumer Helpline)"
     elif is_cyber:
@@ -331,9 +343,13 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
         branch_reason = "Accidental loss/misplacement of items or mobile devices without theft or snatching is handled via an e-Lost / Missing Article report (and CEIR IMEI blocking for phones) rather than a criminal FIR."
         is_unnecessary_fir = True
         unnecessary_warning = (
-            "WARNING: Unnecessary FIR Report — Accidental loss without suspected theft does not normally warrant a full criminal FIR. "
-            "File an e-Lost / Non-Cognizable Report on your State Citizen Portal (and block lost mobile IMEI on CEIR)."
+            "WARNING: Unnecessary FIR Report — Accidental loss without suspected theft does not normally warrant a full criminal FIR."
         )
+        unnecessary_consequences = [
+            "Non-Registration of Criminal FIR: Without theft/snatching/fraud, police convert this into an e-Lost / Non-Cognizable Report (Sec. 174 BNSS).",
+            "Penalty for False Theft Claim (Sec. 217 BNS): Falsely claiming accidental loss was a 'theft' or naming innocent persons can result in up to 1 year imprisonment and/or fine.",
+            "Correct Path: Register a Lost Article / Non-Cognizable Report on your State Citizen Portal (and block lost mobile IMEI via ceir.gov.in).",
+        ]
         portal_ids = ["IN-CEIR-LOST-MOBILE", "IN-DIGITAL-POLICE"]
         helpline = "112 / State Citizen e-Lost Service"
     elif is_civil_minor:
@@ -342,8 +358,13 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
         branch_reason = "Purely civil, landlord-tenant, loan repayment, cheque bounce (NI Act), or minor noise disputes generally require civil court, municipal helpline, or Sec. 174 BNSS Non-Cognizable entry rather than a criminal FIR."
         is_unnecessary_fir = True
         unnecessary_warning = (
-            "WARNING: Unnecessary FIR Report — This appears to be a civil or non-cognizable dispute where a criminal Police FIR may not apply unless a cognizable offence (such as assault, criminal intimidation, or fraud) occurred."
+            "WARNING: Unnecessary FIR Report — This appears to be a civil or non-cognizable dispute where a criminal Police FIR normally does not apply."
         )
+        unnecessary_consequences = [
+            "Non-Cognizable Disposal (Sec. 174 BNSS): Police cannot arrest or investigate purely civil/tenant/loan disputes without Magistrate order.",
+            "Criminal Liability for False Allegation (Sec. 217 & 248 BNS): Giving a civil dispute a false criminal colour may trigger prosecution up to 1–7 years and fine, plus civil malicious-prosecution costs.",
+            "Jurisdictional Delay: Civil Courts, Rent Authorities, NI Act Section 138 complaints, or Legal Aid (15100) are the enforceable forums.",
+        ]
         portal_ids = ["IN-DIGITAL-POLICE"]
         helpline = "112 / Legal Aid (NALSA 15100)"
     elif is_women_child:
@@ -370,6 +391,7 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
         "helpline": helpline,
         "is_unnecessary_fir": is_unnecessary_fir,
         "unnecessary_fir_warning": unnecessary_warning,
+        "unnecessary_fir_consequences": unnecessary_consequences,
         "recommended_portals": recommended_portals,
         "concise_incident_summary": summary_text,
     }

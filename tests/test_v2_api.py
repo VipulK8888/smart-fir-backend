@@ -683,6 +683,8 @@ class TrueFileV2TestCase(unittest.TestCase):
         self.assertEqual(cls_con["branch_code"], "CONSUMER_COURT")
         self.assertTrue(cls_con["is_unnecessary_fir"])
         self.assertIn("Unnecessary FIR", cls_con["unnecessary_fir_warning"])
+        self.assertTrue(len(cls_con["unnecessary_fir_consequences"]) >= 3)
+        self.assertTrue(any("217" in c for c in cls_con["unnecessary_fir_consequences"]))
         self.assertTrue(any("consumerhelpline.gov.in" in p["official_url"] for p in cls_con["recommended_portals"]))
 
         # Cybercrime -> CYBER_CRIME branch + cybercrime.gov.in + not unnecessary

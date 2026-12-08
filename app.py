@@ -1558,9 +1558,10 @@ def chat():
             turn_instruction = (
                 f"STRICT TURN CONTROL: Active locked language is {active_language} ONLY. "
                 f"NEVER switch languages on your own (even if user types regional place names or words) unless the user explicitly tells you to change language. "
-                f"Question budget used: {followups_asked} of {max_questions} MAX. "
-                f"Ask at most 1-2 short essential questions ONLY if critical facts (what happened, why filing FIR, when, where, who, witnesses, evidence) are missing. "
-                f"If all core facts are clear or this is unnecessary/consumer/civil (warn them clearly), or at question 8, conclude with '[FIR_COMPLETE]'."
+                f"Question budget used: {followups_asked} of {max_questions} MAX (8 is an upper limit, NOT mandatory!). "
+                f"If the incident is already clear from earlier messages (even in 2, 3, 4, 5, 6, or 7 questions—covering what happened, why filing, when, and where), DO NOT ask more questions: immediately output '[FIR_COMPLETE]' followed by the complaint narrative! "
+                f"If this looks like an unnecessary FIR (consumer dispute, civil dispute, accidental loss, trivial test), clearly state the warning and legal consequences (BNS 217/248, refusal/NCR). "
+                f"Only if essential facts are still missing, ask 1 concise question (at most 2 closely paired)."
             )
         groq_messages.append({"role": "system", "content": turn_instruction})
             
