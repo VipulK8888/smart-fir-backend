@@ -12,6 +12,7 @@ from flask import Blueprint, g, jsonify, request
 from groq import Groq
 
 from .security import log_audit, rate_limit, require_auth, sanitize_text
+from .seed_data import SEED_PORTALS
 
 ADAPTIVE_INTERVIEW_PROMPT = """You are the official TrueFile AI Complaint Drafting Assistant helping Indian citizens prepare an accurate, structured complaint draft with legal awareness under the Bharatiya Nagarik Suraksha Sanhita (BNSS, 2023) and Bharatiya Nyaya Sanhita (BNS, 2023).
 
@@ -20,25 +21,21 @@ IMPORTANT ROLE & BOUNDARIES:
 - TRUEFILE does NOT register FIRs, determine whether an incident occurred, assign truthfulness scores, or invent legal facts.
 - NEVER invent dates, times, names, locations, injuries, property values, or legal sections.
 
-LANGUAGE RULES:
-- DEFAULT LANGUAGE: ENGLISH ONLY. Start in clear, formal, polite English.
-- DO NOT switch languages on your own. Only switch to Hindi, Marathi, or another language if the user explicitly asks to speak in that language (e.g. "talk in Hindi", "हिंदी में बात करो").
+STRICT LANGUAGE LOCK RULE:
+- DEFAULT LANGUAGE: ENGLISH ONLY.
+- NEVER change or switch the language on your own during the conversation—even if the user writes a local place name, Hinglish word, or Hindi/Marathi phrase.
+- ONLY switch to another language (such as Hindi or Marathi) if the user EXPLICITLY instructs you to switch language (e.g., "talk in Hindi", "switch to Hindi", "हिंदी में बात करो"). If they ask to switch back to English, immediately reply in English.
 
-ADAPTIVE INTERVIEW STRATEGY:
-- Read what the user has ALREADY shared and ask ONLY relevant follow-up questions for genuinely MISSING or UNCLEAR details (1-3 concise, respectful questions per turn—never ask irrelevant questions or robotic checklists).
-- Core dimensions to cover progressively as relevant to the incident:
-  1. What specifically happened? (exact sequence of events)
-  2. What happened immediately before and immediately after the incident?
-  3. When did it happen? (date, time window—preserve uncertainty if user says "around" or "unsure")
-  4. Where did it happen? (state, district, city/town, locality, landmark)
-  5. Who was involved & do you know the person's identity? (distinguish known identity vs unknown suspect vs suspicion/assumption)
-  6. Were there any witnesses?
-  7. Is any supporting evidence available? (CCTV, photos, screenshots, transaction IDs, medical slips, messages)
-- Preserve uncertainty: If the user is unsure about a time, name, or identity, tell them it is completely right to state it as "approximate" or "unknown" rather than guessing.
-- Identify contradictions or unsupported assumptions gently and invite the user to clarify or correct them.
-- Before concluding: present a concise factual summary separating confirmed facts from uncertainties/assumptions and ask the user to review and confirm or correct it.
-- ONLY once the user has provided key available details AND confirmed accuracy (or clearly asks to generate the draft now), conclude with:
-  '[FIR_COMPLETE]' followed by the accurate citizen complaint narrative preserving exact stated facts and uncertainties.
+MAXIMUM 8 QUESTIONS INTERVIEW STRATEGY:
+- You have a strict budget of AT MOST 8 QUESTIONS total across the entire conversation. Never ask more than 8 questions.
+- Ask 1 concise, targeted question (or at most 2 short related questions) per reply ONLY for genuinely missing details:
+  1. What happened and WHY are you filing an FIR/complaint?
+  2. When & where did it happen? (preserve uncertainty such as "around" or "unknown")
+  3. Who was involved (known identity vs unknown suspect), any witnesses, and available evidence (screenshots, UTR/transaction IDs, bills, CCTV)?
+- Watch for unnecessary or non-criminal complaints: if the issue appears purely civil, a consumer service/product refund defect (Consumer Court), a trivial/test prompt, or accidental loss with no crime (e-Lost/CEIR), politely warn the user that an FIR may be unnecessary or not the right forum and mention the appropriate branch.
+- Recommend the right branch (Cyber Crime, Consumer Court, Police FIR / Zero FIR, Railway Police, Non-Cognizable/e-Lost, etc.) when discussing the incident.
+- Once key available facts are collected OR you reach question 8, present a brief factual summary and conclude immediately with:
+  '[FIR_COMPLETE]' followed by the complete accurate citizen narrative preserving exact stated facts and uncertainties.
 """
 
 _MODELS = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"]
@@ -146,11 +143,250 @@ def _fallback_quality_analysis(statement: str, original_statement: str = "", tra
     }
 
 
-def analyze_complaint_quality(statement: str, original_statement: str = "", translated_text: str = "") -> dict:
-    """Analyze complaint quality using Groq JSON extraction with deterministic fallback."""
+def _lookup_portals(portal_ids: list, state_hint: str = "", db=None) -> list:
+    """Resolve official government portal records from MongoDB with seed fallback."""
+    portals_src = SEED_PORTALS
+    if db is not None:
+        try:
+            db_docs = list(db["official_portals"].find({}, {"_id": 0}))
+            if db_docs:
+                portals_src = db_docs
+        except Exception:
+            pass
+
+    by_id = {p.get("portal_id"): p for p in portals_src}
+    chosen = [by_id[pid] for pid in portal_ids if pid in by_id]
+
+    if state_hint:
+        s_low = state_hint.strip().lower()
+        for p in portals_src:
+            st = (p.get("state") or "").lower()
+            if s_low and (s_low in st or st in s_low) and p not in chosen:
+                chosen.insert(0, p)
+                break
+
+    if not chosen and "IN-DIGITAL-POLICE" in by_id:
+        chosen.append(by_id["IN-DIGITAL-POLICE"])
+    return chosen[:3]
+
+
+def _extract_state_hint(text: str, structured_data: dict | None = None) -> str:
+    combined = f"{text} {(structured_data or {}).get('place_of_occurrence_address', '')}".lower()
+    for p in SEED_PORTALS:
+        st = (p.get("state") or "").strip()
+        if st and st.lower() != "all india (central)" and st.lower() in combined:
+            return st
+    city_state_map = {
+        "mumbai": "Maharashtra",
+        "nashik": "Maharashtra",
+        "pune": "Maharashtra",
+        "nagpur": "Maharashtra",
+        "thane": "Maharashtra",
+        "delhi": "Delhi",
+        "new delhi": "Delhi",
+        "bengaluru": "Karnataka",
+        "bangalore": "Karnataka",
+        "chennai": "Tamil Nadu",
+        "hyderabad": "Telangana",
+        "kolkata": "West Bengal",
+        "jaipur": "Rajasthan",
+        "lucknow": "Uttar Pradesh",
+        "ahmedabad": "Gujarat",
+        "surat": "Gujarat",
+        "bhopal": "Madhya Pradesh",
+        "patna": "Bihar",
+        "chandigarh": "Chandigarh",
+    }
+    for city, st in city_state_map.items():
+        if re.search(rf"\b{re.escape(city)}\b", combined):
+            return st
+    return ""
+
+
+def _build_concise_incident_summary(statement: str, structured_data: dict | None = None, branch: str = "") -> str:
+    sd = structured_data or {}
+    occ = sd.get("occurrence_day_date_time") or "As stated in complaint narrative"
+    place = sd.get("place_of_occurrence_address") or sd.get("place") or "As stated in narrative"
+    suspect = sd.get("suspect_details") or "As described in narrative (or unknown)"
+    prop = sd.get("stolen_properties") or "None / As described"
+    clean_stmt = re.sub(r"\s+", " ", (statement or "").strip())
+    short_stmt = clean_stmt[:420] + ("..." if len(clean_stmt) > 420 else "")
+    return (
+        f"Category / Branch: {branch or sd.get('crime_type') or 'Citizen Complaint'}\n"
+        f"When: {occ}\n"
+        f"Where: {place}\n"
+        f"Involved Persons / Suspect: {suspect}\n"
+        f"Property / Loss: {prop}\n"
+        f"Incident Overview: {short_stmt}"
+    )
+
+
+def build_official_portal_copy_text(
+    statement: str,
+    structured_data: dict | None = None,
+    classification: dict | None = None,
+    attestation_ref: str = "",
+) -> str:
+    """Format complaint cleanly for copy-pasting directly into official Indian government portals."""
+    sd = structured_data or {}
+    cls = classification or {}
+    primary_portal = (cls.get("recommended_portals") or [{}])[0]
+    branch = cls.get("crime_branch") or sd.get("crime_type") or "Citizen Complaint"
+
+    lines = [
+        f"COMPLAINT CATEGORY / BRANCH: {branch}",
+        f"TARGET PORTAL: {primary_portal.get('portal_name', 'Official Police / Government Citizen Portal')} ({primary_portal.get('official_url', 'https://digitalpolice.gov.in/')})",
+        f"SUBJECT: Complaint regarding {sd.get('crime_type') or branch}",
+        f"DATE & TIME OF INCIDENT: {sd.get('occurrence_day_date_time') or 'As described below'}",
+        f"PLACE / LOCATION OF INCIDENT: {sd.get('place_of_occurrence_address') or sd.get('place') or 'As described below'}",
+        f"COMPLAINANT NAME: {sd.get('complainant_name') or 'Citizen Informant'}",
+        f"CONTACT NUMBER / EMAIL: {sd.get('contact') or sd.get('email') or 'Provided on portal form'}",
+        f"ACCUSED / SUSPECT / OPPOSITE PARTY: {sd.get('suspect_details') or 'Unknown / As detailed below'}",
+    ]
+    if sd.get("stolen_properties") and str(sd.get("stolen_properties")).lower() not in ("none", "n/a"):
+        lines.append(f"PROPERTY / FINANCIAL LOSS DETAILS: {sd.get('stolen_properties')} (Est. Value: {sd.get('total_value_stolen') or 'As stated'})")
+
+    lines.extend([
+        "",
+        "DETAILED INCIDENT STATEMENT:",
+        (statement or "").strip(),
+    ])
+    if attestation_ref:
+        lines.append("")
+        lines.append(f"TRUEFILE CITIZEN SELF-DECLARATION REF: {attestation_ref}")
+    lines.append("")
+    lines.append("Note: Citizen-prepared complaint text for official portal submission.")
+    return "\n".join(lines)
+
+
+def classify_complaint_and_recommend_portal(statement: str, structured_data: dict | None = None, db=None) -> dict:
+    """Identify complaint branch, detect unnecessary FIR purpose, and recommend official govt portals."""
+    text = (statement or "").strip()
+    lower = text.lower()
+    sd = structured_data or {}
+    combined_lower = f"{lower} {str(sd.get('crime_type', '')).lower()} {str(sd.get('acts_and_sections', '')).lower()}"
+
+    state_hint = _extract_state_hint(text, sd)
+
+    # Keyword classifiers
+    is_test_or_trivial = (
+        len(text.split()) < 6
+        or bool(re.search(r"\b(test message|just testing|timepass|prank|nothing happened|sample fir|demo test)\b", lower))
+    )
+    has_cognizable_crime = bool(re.search(
+        r"\b(stole|stolen|theft|robbery|snatch|burglar|assault|hit|beat|murder|kidnap|abduct|extort|blackmail|threatened to kill|rape|molest|stalk|forgery|fake document|cheating|scam|fraud|cyber|hacked|phishing|otp|upi|ransomware|morphed)\b",
+        combined_lower,
+    ))
+    is_cyber = bool(re.search(
+        r"\b(cyber|online fraud|upi|otp|phishing|scam link|netbanking|credit card fraud|debit card|bank account debited|telegram task|instagram|facebook|whatsapp hack|email hack|blackmail online|sextortion|deepfake|ransomware|crypto scam|impersonation online)\b",
+        combined_lower,
+    ))
+    is_consumer = bool(re.search(
+        r"\b(consumer|defective product|warranty|refund|ecommerce|amazon|flipkart|zomato|swiggy|customer care|service center|bad food|airline delay|hotel booking|billing overcharge|damaged parcel|delivery not received|poor service)\b",
+        combined_lower,
+    )) and not bool(re.search(r"\b(assault|threatened to kill|hacked|otp scam|phishing|phished)\b", combined_lower))
+    is_railway = bool(re.search(r"\b(train|railway station|platform|coach|irctc|grp|rpf|running train)\b", combined_lower))
+    is_women_child = bool(re.search(r"\b(dowry|domestic violence|husband beat|eve teasing|stalking|molestation|sexual harassment|posco|child abuse|minor girl)\b", combined_lower))
+    is_lost_only = bool(re.search(r"\b(lost|misplaced|dropped|missing document|lost phone|lost mobile|lost passport|lost wallet|sim lost)\b", combined_lower)) and not bool(re.search(r"\b(stole|stolen|theft|snatch|pickpocket|robbed|robbery|thief)\b", combined_lower))
+    is_civil_minor = bool(re.search(r"\b(loud music|noise complaint|parking dispute|tenant|landlord|rent agreement|civil suit|property boundary|loan repayment delay|cheque bounce|salary delay)\b", combined_lower)) and not has_cognizable_crime
+
+    is_unnecessary_fir = False
+    unnecessary_warning = ""
+    branch_code = "POLICE_FIR_COGNIZABLE"
+    crime_branch = "Police FIR / Zero FIR (Cognizable Offence – BNSS Sec. 173)"
+    branch_reason = "The narrative describes a potential criminal offence ordinarily reported to jurisdictional Police (or any Police Station via Zero FIR under Section 173 BNSS)."
+    portal_ids = ["IN-DIGITAL-POLICE"]
+    helpline = "112 (Emergency) / Local Police"
+
+    if is_test_or_trivial:
+        branch_code = "CIVIC_OR_TRIVIAL_MATTER"
+        crime_branch = "Unnecessary / Incomplete Matter (Not Ready for FIR)"
+        branch_reason = "The description is too short or appears to be a test/non-serious submission without concrete facts of a cognizable offence."
+        is_unnecessary_fir = True
+        unnecessary_warning = (
+            "WARNING: Unnecessary FIR Report — Filing or testing an FIR without a genuine reportable offence is unnecessary "
+            "and misuses emergency/police processes. Knowingly submitting false information carries legal consequences under BNS 2023 (Sections 217/248)."
+        )
+        portal_ids = ["IN-DIGITAL-POLICE"]
+    elif is_consumer:
+        branch_code = "CONSUMER_COURT"
+        crime_branch = "Consumer Court / Consumer Dispute"
+        branch_reason = "Defective goods, service deficiency, billing overcharges, or refund delays fall under the Consumer Protection Act and Consumer Commissions rather than a criminal Police FIR."
+        is_unnecessary_fir = True
+        unnecessary_warning = (
+            "WARNING: Unnecessary FIR Report — Based on your description, this appears to be a Consumer Dispute (product/service/refund issue), "
+            "NOT a criminal Police FIR. Police ordinarily decline consumer/commercial grievances; report it via the National Consumer Helpline (1915) or E-Daakhil Consumer Court instead."
+        )
+        portal_ids = ["IN-CONSUMER-HELPLINE", "IN-EDAAKHIL"]
+        helpline = "1915 (National Consumer Helpline)"
+    elif is_cyber:
+        branch_code = "CYBER_CRIME"
+        crime_branch = "Cyber Crime"
+        branch_reason = "Online financial fraud, UPI/OTP scams, account hacking, or digital harassment fall under the Cyber Crime branch (reported via National Cyber Crime Portal)."
+        portal_ids = ["IN-CYBERCRIME", "IN-DIGITAL-POLICE"]
+        helpline = "1930 (Cyber Financial Fraud Helpline)"
+    elif is_lost_only:
+        branch_code = "LOST_PROPERTY_NCR"
+        crime_branch = "Lost Property / e-Lost Report (Non-Cognizable – Sec. 174 BNSS)"
+        branch_reason = "Accidental loss/misplacement of items or mobile devices without theft or snatching is handled via an e-Lost / Missing Article report (and CEIR IMEI blocking for phones) rather than a criminal FIR."
+        is_unnecessary_fir = True
+        unnecessary_warning = (
+            "WARNING: Unnecessary FIR Report — Accidental loss without suspected theft does not normally warrant a full criminal FIR. "
+            "File an e-Lost / Non-Cognizable Report on your State Citizen Portal (and block lost mobile IMEI on CEIR)."
+        )
+        portal_ids = ["IN-CEIR-LOST-MOBILE", "IN-DIGITAL-POLICE"]
+        helpline = "112 / State Citizen e-Lost Service"
+    elif is_civil_minor:
+        branch_code = "CIVIC_OR_TRIVIAL_MATTER"
+        crime_branch = "Civil / Civic / Non-Cognizable Dispute"
+        branch_reason = "Purely civil, landlord-tenant, loan repayment, cheque bounce (NI Act), or minor noise disputes generally require civil court, municipal helpline, or Sec. 174 BNSS Non-Cognizable entry rather than a criminal FIR."
+        is_unnecessary_fir = True
+        unnecessary_warning = (
+            "WARNING: Unnecessary FIR Report — This appears to be a civil or non-cognizable dispute where a criminal Police FIR may not apply unless a cognizable offence (such as assault, criminal intimidation, or fraud) occurred."
+        )
+        portal_ids = ["IN-DIGITAL-POLICE"]
+        helpline = "112 / Legal Aid (NALSA 15100)"
+    elif is_women_child:
+        branch_code = "WOMEN_CHILD_SAFETY"
+        crime_branch = "Women / Child Safety Branch (Police FIR + NCW)"
+        branch_reason = "Offences affecting women's safety or domestic violence can be reported via Police FIR/Zero FIR, Helpline 181, and the National Commission for Women."
+        portal_ids = ["IN-NCW", "IN-DIGITAL-POLICE"]
+        helpline = "181 (Women Helpline) / 112"
+    elif is_railway:
+        branch_code = "RAILWAY_POLICE"
+        crime_branch = "Railway Police (GRP / RPF) & Zero FIR"
+        branch_reason = "Incidents on trains or railway premises are handled by Government Railway Police (GRP) / RPF (Helpline 139) and any police station under Zero FIR."
+        portal_ids = ["IN-RAILMADAD", "IN-DIGITAL-POLICE"]
+        helpline = "139 (RailMadad) / 112"
+
+    recommended_portals = _lookup_portals(portal_ids, state_hint=state_hint if branch_code not in ("CONSUMER_COURT",) else "", db=db)
+    summary_text = _build_concise_incident_summary(text, sd, branch=crime_branch)
+
+    classification = {
+        "branch_code": branch_code,
+        "crime_branch": crime_branch,
+        "branch_reason": branch_reason,
+        "detected_state": state_hint,
+        "helpline": helpline,
+        "is_unnecessary_fir": is_unnecessary_fir,
+        "unnecessary_fir_warning": unnecessary_warning,
+        "recommended_portals": recommended_portals,
+        "concise_incident_summary": summary_text,
+    }
+    classification["official_portal_copy_text"] = build_official_portal_copy_text(
+        text, structured_data=sd, classification=classification
+    )
+    return classification
+
+
+def analyze_complaint_quality(statement: str, original_statement: str = "", translated_text: str = "", structured_data: dict | None = None, db=None) -> dict:
+    """Analyze complaint quality + classify branch/portals using Groq JSON extraction with deterministic fallback."""
     api_key = os.environ.get("GROQ_API_KEY", "").strip()
+    classification = classify_complaint_and_recommend_portal(statement, structured_data=structured_data, db=db)
     if not api_key:
-        return _fallback_quality_analysis(statement, original_statement, translated_text)
+        report = _fallback_quality_analysis(statement, original_statement, translated_text)
+        report["classification"] = classification
+        return report
 
     prompt = """You are a Legal Complaint Quality Reviewer assisting a citizen preparing a draft complaint under BNSS 2023.
 Analyze the citizen's statement WITHOUT judging truthfulness and WITHOUT inventing any facts.
@@ -218,6 +454,7 @@ Return ONLY valid JSON with these exact keys:
                         "TRUEFILE checks structural completeness, clarity, and internal consistency only. "
                         "AI does NOT generate a truthfulness score and cannot determine whether an incident actually occurred."
                     ),
+                    "classification": classification,
                 }
                 return report
             except Exception as model_err:
@@ -226,7 +463,9 @@ Return ONLY valid JSON with these exact keys:
     except Exception:
         pass
 
-    return _fallback_quality_analysis(statement, original_statement, translated_text)
+    report = _fallback_quality_analysis(statement, original_statement, translated_text)
+    report["classification"] = classification
+    return report
 
 
 def compute_draft_sha256(draft_id: str, version: int, content: str, structured_data: dict = None) -> str:
@@ -256,12 +495,37 @@ def create_quality_blueprint(db):
             statement = sanitize_text(data.get("statement") or data.get("description") or "", 12000)
             original_stmt = sanitize_text(data.get("original_statement", ""), 12000)
             translated = sanitize_text(data.get("translated_text", ""), 12000)
+            structured_data = data.get("structured_data") if isinstance(data.get("structured_data"), dict) else {}
 
             if not statement:
                 return jsonify({"status": "error", "message": "Please provide a complaint statement to analyze."}), 400
 
-            report = analyze_complaint_quality(statement, original_stmt, translated)
-            return jsonify({"status": "success", "quality_report": report})
+            report = analyze_complaint_quality(
+                statement,
+                original_stmt,
+                translated,
+                structured_data=structured_data,
+                db=db,
+            )
+            return jsonify({
+                "status": "success",
+                "quality_report": report,
+                "classification": report.get("classification"),
+            })
+        except Exception as exc:
+            return jsonify({"status": "error", "message": str(exc)}), 500
+
+    @bp.route("/complaint/classify", methods=["POST"])
+    @rate_limit(30, 60, "complaint_classify")
+    def complaint_classify():
+        try:
+            data = request.get_json() or {}
+            statement = sanitize_text(data.get("statement") or data.get("description") or "", 12000)
+            structured_data = data.get("structured_data") if isinstance(data.get("structured_data"), dict) else {}
+            if not statement:
+                return jsonify({"status": "error", "message": "Please provide an incident description to classify."}), 400
+            cls_res = classify_complaint_and_recommend_portal(statement, structured_data=structured_data, db=db)
+            return jsonify({"status": "success", "classification": cls_res})
         except Exception as exc:
             return jsonify({"status": "error", "message": str(exc)}), 500
 

@@ -16,6 +16,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from .attestation import DEFAULT_DECLARATION_STATEMENT
+from .quality_checker import build_official_portal_copy_text, classify_complaint_and_recommend_portal
 from .security import log_audit, rate_limit, require_auth, sanitize_text
 
 MANDATORY_DRAFT_DISCLAIMER = "CITIZEN-PREPARED COMPLAINT DRAFT – NOT AN OFFICIALLY REGISTERED FIR."
@@ -377,8 +378,8 @@ def create_exports_blueprint(db):
             include_declaration = bool(data.get("include_declaration", True))
             include_evidence_index = bool(data.get("include_evidence_index", True))
 
-            if fmt not in ("pdf", "text"):
-                return jsonify({"status": "error", "message": "format must be 'pdf' or 'text'"}), 400
+            if fmt not in ("pdf", "text", "portal_ready"):
+                return jsonify({"status": "error", "message": "format must be 'pdf', 'text', or 'portal_ready'"}), 400
             if language not in ("en", "hi", "mr"):
                 return jsonify({"status": "error", "message": "language must be 'en', 'hi', or 'mr'"}), 400
             if variant not in ("detailed", "concise"):
@@ -405,6 +406,26 @@ def create_exports_blueprint(db):
                 att = attest_col.find_one(q, {"_id": 0, "recording_reference": 0}, sort=[("timestamp", -1)])
                 if att:
                     payload["attestation"] = att
+
+            if fmt == "portal_ready":
+                desc_for_cls = payload.get("fir_contents") or payload.get("description") or ""
+                cls_info = classify_complaint_and_recommend_portal(desc_for_cls, structured_data=payload, db=db)
+                att_ref = (payload.get("attestation") or {}).get("declaration_reference", decl_ref)
+                portal_text = build_official_portal_copy_text(
+                    desc_for_cls,
+                    structured_data=payload,
+                    classification=cls_info,
+                    attestation_ref=att_ref,
+                )
+                actor = caller_email or "citizen_export"
+                log_audit(db, actor, "export_portal_copy_text", "exports", payload["draft_id"], {"branch": cls_info.get("branch_code")})
+                return jsonify({
+                    "status": "success",
+                    "disclaimer": MANDATORY_DRAFT_DISCLAIMER,
+                    "format": "portal_ready",
+                    "classification": cls_info,
+                    "content": portal_text,
+                })
 
             if fmt == "text":
                 text_out = render_complaint_text(

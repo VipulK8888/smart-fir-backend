@@ -1483,6 +1483,20 @@ def rename_chat_session(chat_id):
     except Exception as e:
         return jsonify({"status": "error", "message": f"Failed to rename session: {str(e)}"}), 500
 
+def _detect_explicit_language_request(text: str):
+    """Detect ONLY explicit user instructions to switch the AI assistant's language."""
+    low = (text or "").strip().lower()
+    if not low:
+        return None
+    if re.search(r"\b(switch to|talk in|speak in|reply in|use|change to|write in|translate to|baat karo|boliye|bola)\b.*\bhindi\b|\bhindi\s+(mein|me|m|please|pls)\b|हिंदी\s*में", low):
+        return "Hindi"
+    if re.search(r"\b(switch to|talk in|speak in|reply in|use|change to|write in|translate to|bola)\b.*\bmarathi\b|\bmarathi\s+(madhe|mein|me|please|pls)\b|मराठी\s*(मध्ये|मधे)", low):
+        return "Marathi"
+    if re.search(r"\b(switch to|back to|talk in|speak in|reply in|use|change to|write in)\b.*\benglish\b|\benglish\s+(please|pls|mein|me)\b", low):
+        return "English"
+    return None
+
+
 @app.route('/chat', methods=['POST'])
 def chat():
     try:
@@ -1498,6 +1512,28 @@ def chat():
         user_email = (data.get("user_email") or "").strip().lower()
         chat_id = data.get("chat_id")
         custom_title = data.get("title")
+        revise_mode = bool(data.get("revise_mode", False))
+        max_questions = 8
+
+        existing_doc = ai_chats_col.find_one({"chat_id": chat_id}) if (user_email and chat_id) else None
+
+        # Strict language lock: default English; switch ONLY if explicitly requested
+        active_language = (data.get("language") or (existing_doc or {}).get("active_language") or "English").strip()
+        if active_language not in ("English", "Hindi", "Marathi"):
+            active_language = "English"
+        for m in messages:
+            if m.get("role") == "user":
+                explicit_lang = _detect_explicit_language_request(m.get("text", ""))
+                if explicit_lang:
+                    active_language = explicit_lang
+        if messages and messages[-1].get("role") == "user":
+            latest_explicit = _detect_explicit_language_request(messages[-1].get("text", ""))
+            if latest_explicit:
+                active_language = latest_explicit
+
+        # Count follow-up questions already asked after the initial greeting
+        followups_asked = sum(1 for m in messages[1:] if m.get("role") != "user")
+        force_complete = (not revise_mode) and (followups_asked >= max_questions)
         
         # Using high performance Groq models with robust fallbacks
         chat_model_names = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"]
@@ -1505,11 +1541,28 @@ def chat():
         groq_messages = []
         # Inject adaptive system prompt into history
         groq_messages.append({"role": "system", "content": SYSTEM_PROMPT})
-        groq_messages.append({"role": "assistant", "content": "Hello, I am your TrueFile AI Complaint Assistant. Please tell me in your own words what happened—including approximate date, time, location, and anyone involved—so I can ask targeted follow-up questions and help you organize an accurate draft."})
+        groq_messages.append({"role": "assistant", "content": "Hello! I am your TrueFile AI Assistant. Tell me what happened and why you want to file an FIR/complaint. I will ask at most 8 quick questions in English (and only switch language if you tell me to)."})
         
         for msg in messages:
             role = "user" if msg["role"] == "user" else "assistant"
             groq_messages.append({"role": role, "content": msg["text"]})
+
+        # Post-history system guard to prevent unwanted mid-chat language flips & enforce max 8 questions
+        if force_complete:
+            turn_instruction = (
+                f"MANDATORY FINALIZATION (8/8 MAX QUESTIONS REACHED): Do NOT ask another question. "
+                f"Output '[FIR_COMPLETE]' at the very start, followed cleanly in English by the structured complaint narrative summarizing all stated facts, why the citizen is reporting, dates/times/locations/suspects/evidence provided (preserving 'unknown' or 'approximate' details). "
+                f"Reply in {active_language} if non-complete commentary is needed, ensuring the '[FIR_COMPLETE]' marker starts the reply."
+            )
+        else:
+            turn_instruction = (
+                f"STRICT TURN CONTROL: Active locked language is {active_language} ONLY. "
+                f"NEVER switch languages on your own (even if user types regional place names or words) unless the user explicitly tells you to change language. "
+                f"Question budget used: {followups_asked} of {max_questions} MAX. "
+                f"Ask at most 1-2 short essential questions ONLY if critical facts (what happened, why filing FIR, when, where, who, witnesses, evidence) are missing. "
+                f"If all core facts are clear or this is unnecessary/consumer/civil (warn them clearly), or at question 8, conclude with '[FIR_COMPLETE]'."
+            )
+        groq_messages.append({"role": "system", "content": turn_instruction})
             
         reply_text = None
         last_error = ""
@@ -1523,7 +1576,7 @@ def chat():
                     completion = client.chat.completions.create(
                         model=chat_model_name,
                         messages=groq_messages,
-                        temperature=0.7,
+                        temperature=0.4 if force_complete else 0.6,
                         max_completion_tokens=1024,
                         top_p=1,
                         stream=False,
@@ -1543,12 +1596,22 @@ def chat():
             last_error = str(e)
         
         if reply_text is not None:
+            if force_complete and not reply_text.strip().startswith("[FIR_COMPLETE]"):
+                user_narrative = "\n".join(
+                    m.get("text", "").strip()
+                    for m in messages
+                    if m.get("role") == "user" and m.get("text", "").strip()
+                )
+                reply_text = f"[FIR_COMPLETE] {user_narrative}"
+
+            is_complete_now = reply_text.strip().startswith("[FIR_COMPLETE]")
+            questions_asked_now = min(max_questions, followups_asked + (0 if is_complete_now else 1))
+
             active_chat_id = chat_id
             active_title = custom_title
             
             if user_email:
                 now = datetime.utcnow()
-                existing_doc = ai_chats_col.find_one({"chat_id": active_chat_id}) if active_chat_id else None
                 
                 if not existing_doc:
                     active_chat_id = str(uuid.uuid4())
@@ -1581,6 +1644,7 @@ def chat():
                         "chat_id": active_chat_id,
                         "user_email": user_email,
                         "title": active_title,
+                        "active_language": active_language,
                         "messages": formatted_msgs,
                         "created_at": now,
                         "updated_at": now
@@ -1605,7 +1669,7 @@ def chat():
                         {"chat_id": active_chat_id},
                         {
                             "$push": {"messages": {"$each": new_msgs}},
-                            "$set": {"updated_at": now}
+                            "$set": {"updated_at": now, "active_language": active_language}
                         }
                     )
 
@@ -1613,7 +1677,10 @@ def chat():
                 "status": "success",
                 "reply": reply_text,
                 "chat_id": active_chat_id,
-                "title": active_title
+                "title": active_title,
+                "active_language": active_language,
+                "questions_asked": questions_asked_now,
+                "max_questions": max_questions,
             })
         else:
             if "429" in last_error or "rate limit" in last_error.lower() or "limit" in last_error.lower():

@@ -608,6 +608,113 @@ class TrueFileV2TestCase(unittest.TestCase):
         blocked = self.client.get("/privacy/policy")
         self.assertEqual(blocked.status_code, 429)
 
+    def test_chat_language_lock_and_max_8_questions_cap(self):
+        class _DummyCompletion:
+            def __init__(self, txt):
+                self.choices = [types.SimpleNamespace(message=types.SimpleNamespace(content=txt))]
+
+        captured_messages = []
+
+        class _DummyGroq:
+            def __init__(self, api_key=None):
+                self.chat = types.SimpleNamespace(
+                    completions=types.SimpleNamespace(create=self._create)
+                )
+
+            def _create(self, model=None, messages=None, **kwargs):
+                captured_messages.append(messages)
+                # Simulate stubborn model returning non-complete text even on turn 9
+                return _DummyCompletion("Follow up question text")
+
+        with patch.dict(os.environ, {"GROQ_API_KEY": "dummy-key"}, clear=False), patch.object(backend_app, "Groq", _DummyGroq):
+            # 1. User mentions a Hindi place word without asking to switch language -> MUST lock English
+            r1 = self.client.post(
+                "/chat",
+                json={
+                    "messages": [
+                        {"role": "model", "text": "Hello! Tell me what happened."},
+                        {"role": "user", "text": "My mobile was stolen near Andheri gali yesterday."},
+                    ]
+                },
+            )
+            self.assertEqual(r1.status_code, 200)
+            b1 = r1.get_json()
+            self.assertEqual(b1["active_language"], "English")
+            self.assertEqual(b1["max_questions"], 8)
+            self.assertEqual(b1["questions_asked"], 1)
+            self.assertIn("English ONLY", captured_messages[-1][-1]["content"])
+
+            # 2. User explicitly asks to talk in Hindi -> switches language cleanly
+            r2 = self.client.post(
+                "/chat",
+                json={
+                    "messages": [
+                        {"role": "model", "text": "Hello! Tell me what happened."},
+                        {"role": "user", "text": "Please talk in Hindi"},
+                    ]
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+            self.assertEqual(r2.get_json()["active_language"], "Hindi")
+
+            # 3. 8 AI follow-ups already asked -> 9th turn forces [FIR_COMPLETE] even if model stubbornly asks Q9
+            msgs_after_8 = [{"role": "model", "text": "Greeting"}]
+            for i in range(1, 9):
+                msgs_after_8.append({"role": "user", "text": f"Detail answer {i}"})
+                msgs_after_8.append({"role": "model", "text": f"Question {i}?"})
+            msgs_after_8.append({"role": "user", "text": "Final answer 8"})
+
+            r_cap = self.client.post("/chat", json={"messages": msgs_after_8})
+            self.assertEqual(r_cap.status_code, 200)
+            cap_json = r_cap.get_json()
+            self.assertTrue(cap_json["reply"].startswith("[FIR_COMPLETE]"))
+            self.assertEqual(cap_json["questions_asked"], 8)
+
+    def test_branch_classification_unnecessary_fir_and_portal_ready_export(self):
+        # Consumer court dispute -> unnecessary criminal FIR warning + consumer portals
+        c_res = self.client.post(
+            "/complaint/classify",
+            json={
+                "statement": "I ordered a defective phone on Flipkart and customer care refused my refund after 10 days.",
+            },
+        )
+        self.assertEqual(c_res.status_code, 200)
+        cls_con = c_res.get_json()["classification"]
+        self.assertEqual(cls_con["branch_code"], "CONSUMER_COURT")
+        self.assertTrue(cls_con["is_unnecessary_fir"])
+        self.assertIn("Unnecessary FIR", cls_con["unnecessary_fir_warning"])
+        self.assertTrue(any("consumerhelpline.gov.in" in p["official_url"] for p in cls_con["recommended_portals"]))
+
+        # Cybercrime -> CYBER_CRIME branch + cybercrime.gov.in + not unnecessary
+        cy_res = self.client.post(
+            "/complaint/classify",
+            json={
+                "statement": "Unknown scammer sent a phishing UPI link and debited Rs 45,000 using OTP fraud on 07-12-2026.",
+            },
+        )
+        self.assertEqual(cy_res.status_code, 200)
+        cls_cy = cy_res.get_json()["classification"]
+        self.assertEqual(cls_cy["branch_code"], "CYBER_CRIME")
+        self.assertFalse(cls_cy["is_unnecessary_fir"])
+        self.assertTrue(any("cybercrime.gov.in" in p["official_url"] for p in cls_cy["recommended_portals"]))
+
+        # Portal-ready export format
+        p_exp = self.client.post(
+            "/complaint/export",
+            json={
+                "format": "portal_ready",
+                "description": "Online UPI phishing fraud of Rs 45,000 on 07-12-2026.",
+                "declaration_reference": "CAS-20261208-XYZ123",
+                "fir_data": {"crime_type": "Cyber Fraud", "complainant_name": "Rohan"},
+            },
+        )
+        self.assertEqual(p_exp.status_code, 200)
+        p_json = p_exp.get_json()
+        self.assertEqual(p_json["format"], "portal_ready")
+        self.assertIn("COMPLAINT CATEGORY / BRANCH:", p_json["content"])
+        self.assertIn("https://cybercrime.gov.in/", p_json["content"])
+        self.assertIn("CAS-20261208-XYZ123", p_json["content"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
