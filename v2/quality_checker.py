@@ -33,8 +33,11 @@ MAXIMUM 8 QUESTIONS INTERVIEW STRATEGY (SOLVE EARLY IF POSSIBLE):
   1. What happened and WHY are you filing an FIR/complaint?
   2. When & where did it happen? (preserve uncertainty such as "around" or "unknown")
   3. Who was involved (known identity vs unknown suspect), any witnesses, and available evidence (screenshots, UTR/transaction IDs, bills, CCTV)?
-- Watch for unnecessary or non-criminal complaints: if the issue appears purely civil, a consumer service/product refund defect (Consumer Court), a trivial/test prompt, or accidental loss with no crime (e-Lost/CEIR), warn the user clearly in chat that filing an FIR may be unnecessary, explain the consequences they may face (BNS Sec 217/248 liability, police rejection/NCR, wasted resources), and mention the right branch & portal.
-- Once core facts are gathered OR if you reach question 8, immediately conclude with:
+- Watch closely for silly, trivial, or unnecessary FIR requests:
+  - Trivial/petty slight-harm issues (e.g., stolen or missing pen, pencil, eraser, notebook, tiffin/lunchbox, water bottle, slipper, snacks/chocolate, minor classroom/roommate pranks, someone staring or not replying — covered by Section 3(5) BNS, 2023 "Act causing slight harm").
+  - Non-criminal / unnecessary FIR issues: pure consumer product defects or refunds (Consumer Helpline 1915), pure civil/landlord/rent/salary/noise disputes, accidental loss without theft (e-Lost / CEIR), or prank/test prompts.
+- For ANY such silly, trivial, or unnecessary FIR request: DO NOT allow drafting an FIR and NEVER output '[FIR_COMPLETE]'. Immediately start your reply with '[FIR_BLOCKED]', clearly refuse FIR drafting, cite the legal position (Sec. 3(5) / 217 / 248 BNS, 2023 or Sec. 174 BNSS), explain the consequences, and suggest the appropriate non-police remedy.
+- Only when a genuine reportable cognizable offence is established (either right away or up to question 8), conclude with:
   '[FIR_COMPLETE]' followed by the complete accurate citizen narrative preserving exact stated facts and uncertainties.
 """
 
@@ -259,8 +262,87 @@ def build_official_portal_copy_text(
     return "\n".join(lines)
 
 
-def classify_complaint_and_recommend_portal(statement: str, structured_data: dict | None = None, db=None) -> dict:
-    """Identify complaint branch, detect unnecessary FIR purpose, and recommend official govt portals."""
+def _has_serious_offence_context(combined_lower: str) -> bool:
+    """Detect whether text involves genuine serious criminal harm or high-value property."""
+    if re.search(
+        r"\b(phone|mobile|iphone|smartphone|laptop|macbook|tablet|ipad|bike|motorcycle|scooter|car|vehicle|gold|chain|ring|jewel|jewellery|jewelry|bag|laptop bag|purse|wallet|cash|atm|debit card|credit card|passport|aadhaar|pan card|pen\s*drive|usb drive|hard\s*disk|camera|watch|assault|beat|beaten|hit|stab|knife|gun|pistol|weapon|injury|blood|hospital|robbery|robbed|snatch|snatched|burglar|housebreak|break\s*in|kidnap|abduct|murder|kill|rape|molest|stalk|blackmail|extort|sextortion|cyber|phishing|otp|upi|scam|fraud|hacked|morphed|dowry|domestic violence|acid)\b",
+        combined_lower,
+    ):
+        return True
+    if re.search(r"\b(\d{4,}|thousand|lakh|lac|crore)\b", combined_lower):
+        return True
+    return False
+
+
+def detect_silly_or_trivial_matter(statement: str, structured_data: dict | None = None) -> bool:
+    """Detect petty/silly items or pranks unsuitable for a criminal Police FIR (Sec. 3(5) BNS)."""
+    sd = structured_data or {}
+    combined_lower = (
+        f"{(statement or '').strip().lower()} "
+        f"{str(sd.get('crime_type', '')).lower()} "
+        f"{str(sd.get('acts_and_sections', '')).lower()}"
+    )
+    if _has_serious_offence_context(combined_lower):
+        return False
+    silly_pattern = (
+        r"\b("
+        r"pen(?!\s*drive)|pens|pencil|pencils|eraser|rubber|sharpener|ruler|scale|"
+        r"notebook|notebooks|textbook|homework|chalk|duster|marker|highlighter|"
+        r"tiffin|lunch\s*box|lunchbox|water\s*bottle|bottle|umbrella|slipper|chappal|"
+        r"sandal|shoes|socks|handkerchief|comb|toothbrush|soap|spoon|plate|cup|mug|"
+        r"biscuit|chocolate|candy|toffee|chips|maggi|samosa|ice\s*cream|cookie|"
+        r"test message|just testing|timepass|prank|just kidding|joke|nothing happened|"
+        r"sample fir|demo test|stared at me|staring at me|looked at me|made a face|"
+        r"unfollowed me|blocked me|left me on read|didn'?t reply|did not reply|"
+        r"unfriended me|took my seat|took my chair|spilled water|ate my food|ate my lunch"
+        r")\b"
+    )
+    return bool(re.search(silly_pattern, combined_lower))
+
+
+def build_blocked_fir_reply(classification: dict, active_language: str = "English") -> str:
+    """Build a crisp blocked-FIR chat refusal message preserving active language."""
+    branch = classification.get("crime_branch") or "Non-FIR / Trivial Matter"
+    reason = classification.get("branch_reason") or (
+        "This request involves trivial harm or a non-criminal dispute where a Police FIR is not permitted."
+    )
+    consequences = classification.get("unnecessary_fir_consequences") or []
+    cons_lines = "\n".join(f"- {c}" for c in consequences[:3])
+    portals = classification.get("recommended_portals") or []
+    portal_hint = ""
+    if portals and classification.get("branch_code") not in ("TRIVIAL_NOT_ALLOWABLE",):
+        p = portals[0]
+        portal_hint = f"\n\nAppropriate Alternative Channel: {p.get('portal_name', '')} ({p.get('official_url', '')})"
+
+    if active_language == "Hindi":
+        return (
+            "[FIR_BLOCKED] माफ़ करें, TrueFile इस विषय के लिए पुलिस FIR ड्राफ्ट बनाने की अनुमति नहीं देता है।\n\n"
+            f"श्रेणी / कारण: {branch}\n{reason}\n\n"
+            f"कानूनी परिणाम एवं जोखिम:\n{cons_lines}{portal_hint}\n\n"
+            "यदि कोई वास्तविक गंभीर संज्ञेय अपराध (जैसे मोबाइल/वाहन चोरी, मारपीट, साइबर धोखाधड़ी) हुआ है, तो कृपया नई चैट में उसका विवरण दें।"
+        )
+    if active_language == "Marathi":
+        return (
+            "[FIR_BLOCKED] क्षमस्व, TrueFile या कारणासाठी पोलिस FIR मसुदा तयार करण्याची परवानगी देत नाही.\n\n"
+            f"कारण / वर्गवारी: {branch}\n{reason}\n\n"
+            f"कायदेशीर परिणाम:\n{cons_lines}{portal_hint}\n\n"
+            "जर खरोखर गंभीर दखलपात्र गुन्हा (उदा. मोबाईल/वाहन चोरी, मारहाण, सायबर फसवणूक) घडला असेल तर कृपया त्याचा तपशील द्या."
+        )
+    return (
+        "[FIR_BLOCKED] FIR Drafting Not Allowed: TrueFile cannot generate a Police FIR for this request.\n\n"
+        f"Category / Reason: {branch}\n{reason}\n\n"
+        f"Legal Position & Consequences:\n{cons_lines}{portal_hint}\n\n"
+        "If a genuine serious criminal offence occurred (e.g., phone/vehicle theft, assault, cyber fraud), please describe that incident to start a valid consultation."
+    )
+
+
+def classify_complaint_and_recommend_portal(
+    statement: str,
+    structured_data: dict | None = None,
+    db=None,
+    allow_short_chat_fragment: bool = False,
+) -> dict:
+    """Identify complaint branch, detect silly/unnecessary FIR purpose, and recommend official govt portals."""
     text = (statement or "").strip()
     lower = text.lower()
     sd = structured_data or {}
@@ -269,14 +351,18 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
     state_hint = _extract_state_hint(text, sd)
 
     # Keyword classifiers
-    is_test_or_trivial = (
-        len(text.split()) < 6
+    is_silly_petty = detect_silly_or_trivial_matter(text, structured_data=sd)
+    is_test_or_trivial = is_silly_petty or (
+        (not allow_short_chat_fragment and len(text.split()) < 6 and not _has_serious_offence_context(combined_lower))
         or bool(re.search(r"\b(test message|just testing|timepass|prank|nothing happened|sample fir|demo test)\b", lower))
     )
-    has_cognizable_crime = bool(re.search(
-        r"\b(stole|stolen|theft|robbery|snatch|burglar|assault|hit|beat|murder|kidnap|abduct|extort|blackmail|threatened to kill|rape|molest|stalk|forgery|fake document|cheating|scam|fraud|cyber|hacked|phishing|otp|upi|ransomware|morphed)\b",
-        combined_lower,
-    ))
+    has_cognizable_crime = _has_serious_offence_context(combined_lower) or (
+        bool(re.search(
+            r"\b(stole|stolen|theft|robbery|snatch|burglar|assault|hit|beat|murder|kidnap|abduct|extort|blackmail|threatened to kill|rape|molest|stalk|forgery|fake document|cheating|scam|fraud|cyber|hacked|phishing|otp|upi|ransomware|morphed)\b",
+            combined_lower,
+        ))
+        and not is_silly_petty
+    )
     is_cyber = bool(re.search(
         r"\b(cyber|online fraud|upi|otp|phishing|scam link|netbanking|credit card fraud|debit card|bank account debited|telegram task|instagram|facebook|whatsapp hack|email hack|blackmail online|sextortion|deepfake|ransomware|crypto scam|impersonation online)\b",
         combined_lower,
@@ -291,6 +377,7 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
     is_civil_minor = bool(re.search(r"\b(loud music|noise complaint|parking dispute|tenant|landlord|rent agreement|civil suit|property boundary|loan repayment delay|cheque bounce|salary delay)\b", combined_lower)) and not has_cognizable_crime
 
     is_unnecessary_fir = False
+    allow_fir_draft = True
     unnecessary_warning = ""
     unnecessary_consequences = []
     branch_code = "POLICE_FIR_COGNIZABLE"
@@ -300,25 +387,36 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
     helpline = "112 (Emergency) / Local Police"
 
     if is_test_or_trivial:
-        branch_code = "CIVIC_OR_TRIVIAL_MATTER"
-        crime_branch = "Unnecessary / Incomplete Matter (Not Ready for FIR)"
-        branch_reason = "The description is too short or appears to be a test/non-serious submission without concrete facts of a cognizable offence."
+        branch_code = "TRIVIAL_NOT_ALLOWABLE" if is_silly_petty else "CIVIC_OR_TRIVIAL_MATTER"
+        crime_branch = (
+            "Trivial / Silly Matter (FIR Not Permitted – Sec. 3(5) BNS)"
+            if is_silly_petty
+            else "Unnecessary / Incomplete Matter (Not Ready for FIR)"
+        )
+        branch_reason = (
+            "Petty or slight-harm incidents (such as a missing/stolen pen, pencil, eraser, stationery, snacks, or classroom pranks) fall under Section 3(5) BNS, 2023 ('Act causing slight harm') and do not warrant a criminal Police FIR. Resolve it directly or through your school, college, hostel, or workplace authority."
+            if is_silly_petty
+            else "The description is too short or appears to be a test/non-serious submission without concrete facts of a cognizable offence."
+        )
         is_unnecessary_fir = True
+        allow_fir_draft = False
         unnecessary_warning = (
-            "WARNING: Unnecessary FIR Report — Filing or testing an FIR without a genuine reportable offence is unnecessary "
-            "and misuses emergency/police processes."
+            "NOT ELIGIBLE FOR FIR: Filing a Police FIR for trivial, petty, or silly matters (like a pen, stationery, or prank) "
+            "is not permitted and misuses police resources."
         )
         unnecessary_consequences = [
-            "Section 217 BNS, 2023: Knowingly giving false information to a public servant can lead to imprisonment up to 1 year, a fine up to Rs. 10,000, or both.",
-            "Section 248 BNS, 2023: Making a false criminal charge with intent to injure carries imprisonment up to 2–7 years and fine.",
-            "Immediate Rejection: Submitting non-serious/incomplete reports wastes police resources and may lead to summary closure or legal action.",
+            "Section 3(5) BNS, 2023 (Act Causing Slight Harm): Law excludes trivial harms that ordinary people resolve outside police stations.",
+            "Section 217 BNS, 2023: Misleading or misusing police authority with non-serious/false reports carries imprisonment up to 1 year and/or fine up to Rs. 10,000.",
+            "Immediate Refusal: Police stations refuse criminal FIRs for petty personal stationery or minor everyday disputes.",
         ]
-        portal_ids = ["IN-DIGITAL-POLICE"]
+        portal_ids = []
+        helpline = "Resolve locally / School-Office Authority"
     elif is_consumer:
         branch_code = "CONSUMER_COURT"
         crime_branch = "Consumer Court / Consumer Dispute"
         branch_reason = "Defective goods, service deficiency, billing overcharges, or refund delays fall under the Consumer Protection Act and Consumer Commissions rather than a criminal Police FIR."
         is_unnecessary_fir = True
+        allow_fir_draft = False
         unnecessary_warning = (
             "WARNING: Unnecessary FIR Report — Based on your description, this appears to be a Consumer Dispute (product/service/refund issue), "
             "NOT a criminal Police FIR."
@@ -342,6 +440,7 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
         crime_branch = "Lost Property / e-Lost Report (Non-Cognizable – Sec. 174 BNSS)"
         branch_reason = "Accidental loss/misplacement of items or mobile devices without theft or snatching is handled via an e-Lost / Missing Article report (and CEIR IMEI blocking for phones) rather than a criminal FIR."
         is_unnecessary_fir = True
+        allow_fir_draft = False
         unnecessary_warning = (
             "WARNING: Unnecessary FIR Report — Accidental loss without suspected theft does not normally warrant a full criminal FIR."
         )
@@ -357,6 +456,7 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
         crime_branch = "Civil / Civic / Non-Cognizable Dispute"
         branch_reason = "Purely civil, landlord-tenant, loan repayment, cheque bounce (NI Act), or minor noise disputes generally require civil court, municipal helpline, or Sec. 174 BNSS Non-Cognizable entry rather than a criminal FIR."
         is_unnecessary_fir = True
+        allow_fir_draft = False
         unnecessary_warning = (
             "WARNING: Unnecessary FIR Report — This appears to be a civil or non-cognizable dispute where a criminal Police FIR normally does not apply."
         )
@@ -380,7 +480,11 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
         portal_ids = ["IN-RAILMADAD", "IN-DIGITAL-POLICE"]
         helpline = "139 (RailMadad) / 112"
 
-    recommended_portals = _lookup_portals(portal_ids, state_hint=state_hint if branch_code not in ("CONSUMER_COURT",) else "", db=db)
+    recommended_portals = (
+        _lookup_portals(portal_ids, state_hint=state_hint if branch_code not in ("CONSUMER_COURT",) else "", db=db)
+        if portal_ids
+        else []
+    )
     summary_text = _build_concise_incident_summary(text, sd, branch=crime_branch)
 
     classification = {
@@ -390,6 +494,7 @@ def classify_complaint_and_recommend_portal(statement: str, structured_data: dic
         "detected_state": state_hint,
         "helpline": helpline,
         "is_unnecessary_fir": is_unnecessary_fir,
+        "allow_fir_draft": allow_fir_draft,
         "unnecessary_fir_warning": unnecessary_warning,
         "unnecessary_fir_consequences": unnecessary_consequences,
         "recommended_portals": recommended_portals,

@@ -31,7 +31,11 @@ from werkzeug.utils import secure_filename
 
 from v2 import register_v2_modules
 from v2.exports import MANDATORY_DRAFT_DISCLAIMER, generate_citizen_draft_pdf
-from v2.quality_checker import ADAPTIVE_INTERVIEW_PROMPT
+from v2.quality_checker import (
+    ADAPTIVE_INTERVIEW_PROMPT,
+    build_blocked_fir_reply,
+    classify_complaint_and_recommend_portal,
+)
 from v2.security import (
     ALLOWED_MEDIA_EXTENSIONS,
     MAX_MEDIA_UPLOAD_BYTES,
@@ -1502,16 +1506,81 @@ def _detect_explicit_language_request(text: str):
     return None
 
 
+def _persist_chat_turn(user_email, chat_id, existing_doc, active_title, active_language, messages, reply_text):
+    """Persist chat turn to MongoDB ai_chats collection and return (chat_id, title)."""
+    active_chat_id = chat_id
+    resolved_title = active_title
+    if not user_email:
+        return active_chat_id, resolved_title
+
+    now = datetime.utcnow()
+    if not existing_doc:
+        active_chat_id = str(uuid.uuid4())
+        if not resolved_title:
+            first_user_text = ""
+            for m in messages:
+                if m.get("role") == "user" and m.get("text"):
+                    first_user_text = m.get("text", "").strip()
+                    break
+            if first_user_text:
+                clean_t = re.sub(r'\[.*?\]', '', first_user_text).strip()
+                resolved_title = clean_t[:36].strip() + ("..." if len(clean_t) > 36 else "")
+            else:
+                resolved_title = "FIR Consultation"
+
+        formatted_msgs = [
+            {
+                "role": m.get("role", "user"),
+                "text": m.get("text", ""),
+                "timestamp": m.get("timestamp") or now.isoformat(),
+            }
+            for m in messages
+        ]
+        formatted_msgs.append({
+            "role": "model",
+            "text": reply_text,
+            "timestamp": now.isoformat(),
+        })
+        ai_chats_col.insert_one({
+            "chat_id": active_chat_id,
+            "user_email": user_email,
+            "title": resolved_title,
+            "active_language": active_language,
+            "messages": formatted_msgs,
+            "created_at": now,
+            "updated_at": now,
+        })
+    else:
+        resolved_title = existing_doc.get("title") or resolved_title or "FIR Consultation"
+        last_user_msg = messages[-1] if messages else {"role": "user", "text": ""}
+        new_msgs = [
+            {
+                "role": "user",
+                "text": last_user_msg.get("text", ""),
+                "timestamp": last_user_msg.get("timestamp") or now.isoformat(),
+            },
+            {
+                "role": "model",
+                "text": reply_text,
+                "timestamp": now.isoformat(),
+            },
+        ]
+        ai_chats_col.update_one(
+            {"chat_id": active_chat_id},
+            {
+                "$push": {"messages": {"$each": new_msgs}},
+                "$set": {"updated_at": now, "active_language": active_language},
+            },
+        )
+    return active_chat_id, resolved_title
+
+
 @app.route('/chat', methods=['POST'])
 def chat():
     try:
         data = request.get_json()
         if not data or "messages" not in data:
             return jsonify({"status": "error", "message": "Missing messages array"}), 400
-            
-        GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
-        if not GROQ_API_KEY:
-             return jsonify({"status": "error", "message": "Backend is missing GROQ_API_KEY environment variable. Chatbot is offline."}), 500
              
         messages = data["messages"]
         user_email = (data.get("user_email") or "").strip().lower()
@@ -1539,6 +1608,42 @@ def chat():
         # Count follow-up questions already asked after the initial greeting
         followups_asked = sum(1 for m in messages[1:] if m.get("role") != "user")
         force_complete = (not revise_mode) and (followups_asked >= max_questions)
+
+        # Hard pre-check: refuse silly, trivial (e.g., stolen pen), or non-FIR requests immediately
+        user_texts_joined = "\n".join(
+            m.get("text", "").strip()
+            for m in messages
+            if m.get("role") == "user" and m.get("text", "").strip()
+        )
+        pre_cls = (
+            classify_complaint_and_recommend_portal(
+                user_texts_joined,
+                db=db,
+                allow_short_chat_fragment=True,
+            )
+            if user_texts_joined
+            else None
+        )
+        if pre_cls and not pre_cls.get("allow_fir_draft", True):
+            blocked_reply = build_blocked_fir_reply(pre_cls, active_language=active_language)
+            active_chat_id, active_title = _persist_chat_turn(
+                user_email, chat_id, existing_doc, custom_title, active_language, messages, blocked_reply
+            )
+            return jsonify({
+                "status": "success",
+                "reply": blocked_reply,
+                "fir_blocked": True,
+                "classification": pre_cls,
+                "chat_id": active_chat_id,
+                "title": active_title,
+                "active_language": active_language,
+                "questions_asked": followups_asked,
+                "max_questions": max_questions,
+            })
+
+        GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
+        if not GROQ_API_KEY:
+            return jsonify({"status": "error", "message": "Backend is missing GROQ_API_KEY environment variable. Chatbot is offline."}), 500
         
         # Using high performance Groq models with robust fallbacks
         chat_model_names = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"]
@@ -1552,21 +1657,22 @@ def chat():
             role = "user" if msg["role"] == "user" else "assistant"
             groq_messages.append({"role": role, "content": msg["text"]})
 
-        # Post-history system guard to prevent unwanted mid-chat language flips & enforce max 8 questions
+        # Post-history system guard to prevent unwanted mid-chat language flips & block silly/unnecessary FIRs
         if force_complete:
             turn_instruction = (
                 f"MANDATORY FINALIZATION (8/8 MAX QUESTIONS REACHED): Do NOT ask another question. "
-                f"Output '[FIR_COMPLETE]' at the very start, followed cleanly in English by the structured complaint narrative summarizing all stated facts, why the citizen is reporting, dates/times/locations/suspects/evidence provided (preserving 'unknown' or 'approximate' details). "
-                f"Reply in {active_language} if non-complete commentary is needed, ensuring the '[FIR_COMPLETE]' marker starts the reply."
+                f"First verify this is a real serious reportable offence: if it is trivial/silly (like stolen pen/pencil/snacks/prank) or unnecessary non-FIR (consumer refund, pure civil/rent dispute, accidental loss), start with '[FIR_BLOCKED]' and refuse FIR drafting with legal consequences. "
+                f"Otherwise output '[FIR_COMPLETE]' at the very start, followed cleanly in English by the structured complaint narrative summarizing all stated facts, why the citizen is reporting, dates/times/locations/suspects/evidence provided (preserving 'unknown' or 'approximate' details). "
+                f"Reply in {active_language} if non-complete commentary is needed."
             )
         else:
             turn_instruction = (
                 f"STRICT TURN CONTROL: Active locked language is {active_language} ONLY. "
                 f"NEVER switch languages on your own (even if user types regional place names or words) unless the user explicitly tells you to change language. "
                 f"Question budget used: {followups_asked} of {max_questions} MAX (8 is an upper limit, NOT mandatory!). "
-                f"If the incident is already clear from earlier messages (even in 2, 3, 4, 5, 6, or 7 questions—covering what happened, why filing, when, and where), DO NOT ask more questions: immediately output '[FIR_COMPLETE]' followed by the complaint narrative! "
-                f"If this looks like an unnecessary FIR (consumer dispute, civil dispute, accidental loss, trivial test), clearly state the warning and legal consequences (BNS 217/248, refusal/NCR). "
-                f"Only if essential facts are still missing, ask 1 concise question (at most 2 closely paired)."
+                f"If this request is silly, trivial (e.g., pen/pencil/stationery/tiffin/snack stolen or minor prank under Sec. 3(5) BNS) or unnecessary non-FIR (consumer defect/refund, pure civil/rent/parking/noise dispute, accidental loss without theft, test/joke), DO NOT allow filing an FIR and DO NOT ask follow-up questions: immediately start your reply with '[FIR_BLOCKED]', refuse FIR drafting, state the consequences (Sec. 3(5)/217/248 BNS, Sec. 174 BNSS), and suggest the appropriate non-FIR path. "
+                f"If a genuine reportable criminal incident is already clear (even in 2, 3, 4, 5, 6, or 7 questions—covering what happened, why filing, when, and where), immediately output '[FIR_COMPLETE]' followed by the complaint narrative! "
+                f"Only if essential facts of a genuine offence are still missing, ask 1 concise question (at most 2 closely paired)."
             )
         groq_messages.append({"role": "system", "content": turn_instruction})
             
@@ -1602,92 +1708,37 @@ def chat():
             last_error = str(e)
         
         if reply_text is not None:
-            if force_complete and not reply_text.strip().startswith("[FIR_COMPLETE]"):
-                user_narrative = "\n".join(
-                    m.get("text", "").strip()
-                    for m in messages
-                    if m.get("role") == "user" and m.get("text", "").strip()
-                )
-                reply_text = f"[FIR_COMPLETE] {user_narrative}"
+            stripped_reply = reply_text.strip()
+            is_blocked_now = stripped_reply.startswith("[FIR_BLOCKED]")
+            blocked_cls = pre_cls
 
-            is_complete_now = reply_text.strip().startswith("[FIR_COMPLETE]")
-            questions_asked_now = min(max_questions, followups_asked + (0 if is_complete_now else 1))
+            if (not is_blocked_now) and (force_complete or stripped_reply.startswith("[FIR_COMPLETE]")):
+                if pre_cls and not pre_cls.get("allow_fir_draft", True):
+                    is_blocked_now = True
+                    reply_text = build_blocked_fir_reply(pre_cls, active_language=active_language)
+                elif force_complete and not stripped_reply.startswith("[FIR_COMPLETE]"):
+                    reply_text = f"[FIR_COMPLETE] {user_texts_joined}"
 
-            active_chat_id = chat_id
-            active_title = custom_title
-            
-            if user_email:
-                now = datetime.utcnow()
-                
-                if not existing_doc:
-                    active_chat_id = str(uuid.uuid4())
-                    if not active_title:
-                        first_user_text = ""
-                        for m in messages:
-                            if m.get("role") == "user" and m.get("text"):
-                                first_user_text = m.get("text", "").strip()
-                                break
-                        if first_user_text:
-                            clean_t = re.sub(r'\[.*?\]', '', first_user_text).strip()
-                            active_title = clean_t[:36].strip() + ("..." if len(clean_t) > 36 else "")
-                        else:
-                            active_title = "FIR Consultation"
-                            
-                    formatted_msgs = []
-                    for m in messages:
-                        formatted_msgs.append({
-                            "role": m.get("role", "user"),
-                            "text": m.get("text", ""),
-                            "timestamp": m.get("timestamp") or now.isoformat()
-                        })
-                    formatted_msgs.append({
-                        "role": "model",
-                        "text": reply_text,
-                        "timestamp": now.isoformat()
-                    })
-                    
-                    ai_chats_col.insert_one({
-                        "chat_id": active_chat_id,
-                        "user_email": user_email,
-                        "title": active_title,
-                        "active_language": active_language,
-                        "messages": formatted_msgs,
-                        "created_at": now,
-                        "updated_at": now
-                    })
-                else:
-                    active_title = existing_doc.get("title") or active_title or "FIR Consultation"
-                    last_user_msg = messages[-1] if messages else {"role": "user", "text": ""}
-                    
-                    new_msgs = [
-                        {
-                            "role": "user",
-                            "text": last_user_msg.get("text", ""),
-                            "timestamp": last_user_msg.get("timestamp") or now.isoformat()
-                        },
-                        {
-                            "role": "model",
-                            "text": reply_text,
-                            "timestamp": now.isoformat()
-                        }
-                    ]
-                    ai_chats_col.update_one(
-                        {"chat_id": active_chat_id},
-                        {
-                            "$push": {"messages": {"$each": new_msgs}},
-                            "$set": {"updated_at": now, "active_language": active_language}
-                        }
-                    )
+            is_complete_now = (not is_blocked_now) and reply_text.strip().startswith("[FIR_COMPLETE]")
+            questions_asked_now = min(max_questions, followups_asked + (0 if (is_complete_now or is_blocked_now) else 1))
 
-            return jsonify({
+            active_chat_id, active_title = _persist_chat_turn(
+                user_email, chat_id, existing_doc, custom_title, active_language, messages, reply_text
+            )
+
+            resp_payload = {
                 "status": "success",
                 "reply": reply_text,
+                "fir_blocked": is_blocked_now,
                 "chat_id": active_chat_id,
                 "title": active_title,
                 "active_language": active_language,
                 "questions_asked": questions_asked_now,
                 "max_questions": max_questions,
-            })
+            }
+            if is_blocked_now and blocked_cls:
+                resp_payload["classification"] = blocked_cls
+            return jsonify(resp_payload)
         else:
             if "429" in last_error or "rate limit" in last_error.lower() or "limit" in last_error.lower():
                 return jsonify({

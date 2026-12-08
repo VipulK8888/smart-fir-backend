@@ -717,6 +717,59 @@ class TrueFileV2TestCase(unittest.TestCase):
         self.assertIn("https://cybercrime.gov.in/", p_json["content"])
         self.assertIn("CAS-20261208-XYZ123", p_json["content"])
 
+    def test_chatbot_blocks_silly_trivial_and_unnecessary_firs(self):
+        # 1. Silly / trivial complaint ("pen stolen") MUST be refused cleanly
+        r_pen = self.client.post(
+            "/chat",
+            json={
+                "messages": [
+                    {"role": "model", "text": "Hello! Tell me what happened."},
+                    {"role": "user", "text": "My pen was stolen in school today, please file an FIR."},
+                ]
+            },
+        )
+        self.assertEqual(r_pen.status_code, 200)
+        pen_json = r_pen.get_json()
+        self.assertTrue(pen_json["fir_blocked"])
+        self.assertTrue(pen_json["reply"].startswith("[FIR_BLOCKED]"))
+        self.assertFalse(pen_json["reply"].startswith("[FIR_COMPLETE]"))
+        self.assertFalse(pen_json["classification"]["allow_fir_draft"])
+        self.assertEqual(pen_json["classification"]["branch_code"], "TRIVIAL_NOT_ALLOWABLE")
+
+        # 2. Pen drive + laptop theft is a real serious crime -> NOT blocked
+        class _DummyCompletion:
+            def __init__(self, txt):
+                self.choices = [types.SimpleNamespace(message=types.SimpleNamespace(content=txt))]
+
+        class _DummyGroq:
+            def __init__(self, api_key=None):
+                self.chat = types.SimpleNamespace(
+                    completions=types.SimpleNamespace(create=lambda **kwargs: _DummyCompletion("Where in Pune did this happen?"))
+                )
+
+        with patch.dict(os.environ, {"GROQ_API_KEY": "dummy-key"}, clear=False), patch.object(backend_app, "Groq", _DummyGroq):
+            r_usb = self.client.post(
+                "/chat",
+                json={
+                    "messages": [
+                        {"role": "model", "text": "Hello! Tell me what happened."},
+                        {"role": "user", "text": "Someone stole my pen drive and laptop from my bag at Pune station."},
+                    ]
+                },
+            )
+            self.assertEqual(r_usb.status_code, 200)
+            usb_json = r_usb.get_json()
+            self.assertFalse(usb_json.get("fir_blocked", False))
+            self.assertIn("Pune", usb_json["reply"])
+
+        # 3. Direct /complaint/classify on stolen pen marks allow_fir_draft False
+        c_pen = self.client.post("/complaint/classify", json={"statement": "Someone stole my blue pen from desk."})
+        self.assertEqual(c_pen.status_code, 200)
+        cls_pen = c_pen.get_json()["classification"]
+        self.assertFalse(cls_pen["allow_fir_draft"])
+        self.assertTrue(cls_pen["is_unnecessary_fir"])
+        self.assertEqual(cls_pen["branch_code"], "TRIVIAL_NOT_ALLOWABLE")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
